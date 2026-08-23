@@ -1,201 +1,252 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-RED='\e[0;31m'
-GREEN='\e[1;32m'
-BLUE='\e[0;36m'
-YELLOW='\e[1;33m'
-NC='\e[0m'
+AK_ACCOUNT_VERSION="2.0.0"
 
-DEFAULT_INSTALL_DIR='/root/hxsy'
-DB_USER='postgres'
-DB_NAME_MEMBER='FFMember'
-DB_NAME_ACCOUNT='FFAccount'
-DB_CONFIG_FILENAME='setup.ini'
-DB_PASSWORD_KEY='AccountDBPW'
-DEFAULT_PVALUES=0
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-error_exit() {
-    echo -e "${RED}[ERROR] $1${NC}" >&2
+if [[ -r "$SCRIPT_DIR/common.sh" ]]; then
+    . "$SCRIPT_DIR/common.sh"
+elif [[ -r "/root/hxsy/common.sh" ]]; then
+    . "/root/hxsy/common.sh"
+else
+    echo "ERROR: common.sh not found next to this script." >&2
     exit 1
+fi
+
+ak_conf_load
+INSTALL_DIR="$SCRIPT_DIR"
+[[ -d ${AK_INSTALL_DIR:-} ]] && INSTALL_DIR="$AK_INSTALL_DIR"
+
+DB_USER="postgres"
+DB_MEMBER="FFMember"
+DB_ACCOUNT="FFAccount"
+DB_PASS=""
+PG_MODE="peer"
+LOG_FILE="/tmp/ak-account.log"
+
+BATCH_USER=""
+BATCH_PASS=""
+BATCH_PVALUES=""
+
+usage() {
+    cat <<EOF
+Aura Kingdom account manager ${AK_ACCOUNT_VERSION}
+
+Usage: ./account_creator.sh [options]
+
+  --user=NAME       Create this account without prompting
+  --pass=PASSWORD   Password for --user
+  --pvalues=N       Starting point balance (default 0)
+  --lang=CODE       en de ru fr zh ko ja pt pt_BR tr
+  --help            Show this text
+EOF
 }
 
-check_dependencies() {
-    echo -e "${BLUE}>> Checking required commands...${NC}"
-    local missing=0
-    for cmd in psql md5sum sudo grep cut sed; do
-        if ! command -v "$cmd" &> /dev/null; then
-            echo -e "${RED}- Command '$cmd' not found. Please install it.${NC}" >&2
-            missing=1
-        else
-             echo -e "${GREEN}- Command '$cmd' is available.${NC}"
-        fi
-    done
-    if [ "$missing" -eq 1 ]; then
-        error_exit "Missing required commands. Cannot continue."
+for arg in "$@"; do
+    case "$arg" in
+        --user=*)    BATCH_USER="${arg#*=}" ;;
+        --pass=*)    BATCH_PASS="${arg#*=}" ;;
+        --pvalues=*) BATCH_PVALUES="${arg#*=}" ;;
+        --lang=*)    ak_set_lang "${arg#*=}" ;;
+        --help|-h)   usage; exit 0 ;;
+        *)           usage; exit 1 ;;
+    esac
+done
+
+ak_log_init "$LOG_FILE"
+
+[[ ${EUID:-$(id -u)} -eq 0 ]] || { echo "$(t need_root)" >&2; exit 1; }
+ak_have psql || { echo "psql not found" >&2; exit 1; }
+
+read_ini_password() {
+    local file="$INSTALL_DIR/setup.ini" value
+    [[ -r $file ]] || return 1
+    value=$(grep -m1 -E '^[[:space:]]*AccountDBPW[[:space:]]*=' "$file" 2>/dev/null | cut -d'=' -f2- | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [[ -n $value ]] || return 1
+    printf '%s' "$value"
+}
+
+pq() {
+    if [[ $PG_MODE == peer ]]; then
+        (cd /tmp && sudo -u "$DB_USER" psql -v ON_ERROR_STOP=1 -tAX "$@")
+    else
+        PGPASSWORD="$DB_PASS" psql -h 127.0.0.1 -U "$DB_USER" -v ON_ERROR_STOP=1 -tAX "$@"
     fi
 }
 
-read_db_password() {
-    local config_path="$1"
-    if [[ -f "$config_path" ]]; then
-        DB_PASS=$(grep "^${DB_PASSWORD_KEY}=" "$config_path" | head -n 1 | cut -d'=' -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-
-        if [[ -z "$DB_PASS" ]]; then
-             echo -e "${YELLOW}[WARNING] Key '${DB_PASSWORD_KEY}' not found or empty in '$config_path'.${NC}" >&2
-             return 1
-        else
-            echo -e "${GREEN}>> Database password read successfully using key '${DB_PASSWORD_KEY}' from '$config_path'.${NC}"
-            return 0
-        fi
-    else
-        echo -e "${YELLOW}[INFO] Configuration file '$config_path' not found.${NC}" >&2
-        return 1
+connect() {
+    if pq -d "$DB_MEMBER" -c "SELECT 1" >/dev/null 2>&1; then
+        return 0
     fi
+    PG_MODE="password"
+    DB_PASS=$(read_ini_password) || DB_PASS=""
+    if [[ -n $DB_PASS ]] && pq -d "$DB_MEMBER" -c "SELECT 1" >/dev/null 2>&1; then
+        return 0
+    fi
+    ui_warn "$(t acc_dbpass_missing "$INSTALL_DIR/setup.ini")"
+    while :; do
+        ak_read DB_PASS "  $(t acc_dbpass_q "$DB_USER"): " silent || exit 1
+        [[ -n $DB_PASS ]] || continue
+        pq -d "$DB_MEMBER" -c "SELECT 1" >/dev/null 2>&1 && return 0
+        ui_err "$(t acc_db_error "$LOG_FILE")"
+    done
 }
 
-create_game_account() {
-    local db_password=$1
+account_exists() {
+    [[ $(pq -d "$DB_MEMBER" -c "SELECT 1 FROM tb_user WHERE mid = '$(ak_sql_escape "$1")' LIMIT 1;" 2>/dev/null) == "1" ]]
+}
 
-    echo -e "\n${BLUE}--- Create New Game Account ---${NC}"
-
-    local username
-    while true; do
-        read -p "Username (3-16 chars, lowercase letters and numbers only): " username
-        if [[ "$username" =~ ^[a-z0-9]{3,16}$ ]]; then
-            local check_user_sql="SELECT 1 FROM tb_user WHERE mid = '$username';"
-            local existing_user
-            existing_user=$(PGPASSWORD="$db_password" sudo -H -u "$DB_USER" psql -qtA -d "$DB_NAME_MEMBER" -c "$check_user_sql")
-            local psql_exit_code=$?
-
-            if [[ $psql_exit_code -ne 0 ]]; then
-                 echo -e "${YELLOW}[WARNING] Database error while checking username. See errors above. Proceeding cautiously.${NC}" >&2
-                 break
-            elif [[ "$existing_user" == "1" ]]; then
-                 echo -e "${YELLOW}[WARNING] Username '$username' already exists. Please choose another.${NC}" >&2
-            else
-                 break
-            fi
-        else
-            echo -e "${RED}[ERROR] Invalid username format. Must be 3-16 chars, lowercase letters (a-z), and numbers (0-9).${NC}" >&2
+ask_username() {
+    local __var="$1" name
+    while :; do
+        ak_read name "  $(t acc_user_q): " || exit 1
+        if [[ ! $name =~ ^[a-z0-9]{3,16}$ ]]; then
+            ui_warn "$(t acc_user_bad)"
+            continue
         fi
-    done
-
-    local password password_confirm
-    while true; do
-        read -s -p "Password (min 6 characters): " password
-        echo ""
-        read -s -p "Confirm Password: " password_confirm
-        echo ""
-
-        if [[ ${#password} -lt 6 ]]; then
-            echo -e "${RED}[ERROR] Password must be at least 6 characters long.${NC}" >&2
-        elif [[ "$password" != "$password_confirm" ]]; then
-            echo -e "${RED}[ERROR] Passwords do not match. Please try again.${NC}" >&2
-        else
-            break
+        if account_exists "$name"; then
+            ui_warn "$(t acc_user_taken "$name")"
+            continue
         fi
+        printf -v "$__var" '%s' "$name"
+        return 0
     done
+}
 
-    local password_hash
-    password_hash=$(echo -n "$password" | md5sum | cut -d ' ' -f1)
+ask_password() {
+    local __var="$1" pass confirm
+    while :; do
+        ak_read pass "  $(t acc_pass_q): " silent || exit 1
+        if (( ${#pass} < 6 )); then ui_warn "$(t acc_pass_short)"; continue; fi
+        ak_read confirm "  $(t acc_pass_q2): " silent || exit 1
+        if [[ $pass != "$confirm" ]]; then ui_warn "$(t acc_pass_mismatch)"; continue; fi
+        printf -v "$__var" '%s' "$pass"
+        return 0
+    done
+}
 
-    local pvalues_to_set=$DEFAULT_PVALUES
-    local set_pvalues_choice
-    read -p "Set custom pvalues? (Default is ${DEFAULT_PVALUES}) [y/N]: " set_pvalues_choice
-    if [[ "$set_pvalues_choice" =~ ^[Yy]$ ]]; then
-        while true; do
-            read -p "Enter numeric pvalues: " pvalues_input
-            if [[ "$pvalues_input" =~ ^[0-9]+$ ]]; then
-                pvalues_to_set=$pvalues_input
-                echo -e "${BLUE}>> Using custom pvalues: $pvalues_to_set${NC}"
-                break
-            else
-                echo -e "${RED}[ERROR] Invalid input. Please enter only numbers.${NC}" >&2
-            fi
-        done
-    else
-        echo -e "${BLUE}>> Using default pvalues: $pvalues_to_set${NC}"
-    fi
+create_account() {
+    local name="$1" pass="$2" pvalues="$3"
+    local u p hash uid
+    u=$(ak_sql_escape "$name")
+    p=$(ak_sql_escape "$pass")
+    hash=$(printf '%s' "$pass" | md5sum | cut -d' ' -f1)
 
-    echo -e "${BLUE}>> Adding account '$username' to the database...${NC}"
+    uid=$(pq -d "$DB_MEMBER" -c "INSERT INTO tb_user (mid, password, pwd, pvalues) VALUES ('$u', '$p', '$hash', $pvalues) RETURNING idnum;" 2>>"$LOG_FILE") || {
+        ui_err "$(t acc_db_error "$LOG_FILE")"; return 1; }
+    [[ -n $uid ]] || { ui_err "$(t acc_db_error "$LOG_FILE")"; return 1; }
 
-    local insert_member_sql="INSERT INTO tb_user (mid, password, pwd, pvalues) VALUES ('$username', '$password', '$password_hash', $pvalues_to_set) RETURNING idnum;"
-    local user_id
-    user_id=$(PGPASSWORD="$db_password" sudo -H -u "$DB_USER" psql -qtA -d "$DB_NAME_MEMBER" -c "$insert_member_sql")
-    local psql_exit_code=$?
-
-    if [[ $psql_exit_code -ne 0 || -z "$user_id" ]]; then
-        echo -e "${RED}[ERROR] Failed to add account to '$DB_NAME_MEMBER'! Username might already exist or another DB issue occurred.${NC}" >&2
-        echo -e "${RED}>> Please check any psql error messages above.${NC}" >&2
+    if ! pq -d "$DB_ACCOUNT" -c "INSERT INTO accounts (id, username, password) VALUES ($uid, '$u', '$p');" >>"$LOG_FILE" 2>&1; then
+        pq -d "$DB_MEMBER" -c "DELETE FROM tb_user WHERE idnum = $uid;" >>"$LOG_FILE" 2>&1 || true
+        ui_err "$(t acc_db_error "$LOG_FILE")"
         return 1
-    else
-        echo -e "${GREEN}>> Account added to '$DB_NAME_MEMBER' successfully (ID: $user_id).${NC}"
     fi
 
-    local insert_account_sql="INSERT INTO accounts (id, username, password) VALUES ($user_id, '$username', '$password');"
-    PGPASSWORD="$db_password" sudo -H -u "$DB_USER" psql -q -d "$DB_NAME_ACCOUNT" -c "$insert_account_sql"
-    psql_exit_code=$?
-
-    if [[ $psql_exit_code -ne 0 ]]; then
-        echo -e "${RED}[ERROR] Failed to add account to '$DB_NAME_ACCOUNT'!${NC}" >&2
-        echo -e "${RED}>> Please check any psql error messages above.${NC}" >&2
-        echo -e "${YELLOW}[WARNING] Account was added to '$DB_NAME_MEMBER' but failed in '$DB_NAME_ACCOUNT'. Database might be inconsistent!${NC}" >&2
-        return 1
-    else
-        echo -e "${GREEN}>> Account added to '$DB_NAME_ACCOUNT' successfully.${NC}"
-    fi
-
-    echo -e "${GREEN}--- Account '$username' created successfully! (pvalues: $pvalues_to_set) ---${NC}"
+    ui_ok "$(t acc_created "$name")"
     return 0
 }
 
-echo -e "${BLUE}
-==================================================
-        Game Account Creation Tool
-==================================================${NC}"
-
-check_dependencies
-
-INSTALL_DIR="$DEFAULT_INSTALL_DIR"
-DB_PASS=""
-
-if [[ -d "$INSTALL_DIR" ]]; then
-    echo -e "${BLUE}>> Using default installation directory: ${INSTALL_DIR}${NC}"
-    CONFIG_FILE_PATH="${INSTALL_DIR}/${DB_CONFIG_FILENAME}"
-
-    if ! read_db_password "$CONFIG_FILE_PATH"; then
-        echo -e "${YELLOW}Could not automatically read database password from '$CONFIG_FILE_PATH' using key '${DB_PASSWORD_KEY}'.${NC}" >&2
-        echo -e "${BLUE}Please enter the database password for user '$DB_USER':${NC}"
-        read -s -p "Database Password: " DB_PASS_input
-        echo ""
-        if [[ -z "$DB_PASS_input" ]]; then
-            error_exit "Database password not provided."
-        fi
-        DB_PASS="$DB_PASS_input"
+change_password() {
+    local name pass u p hash
+    ak_read name "  $(t acc_user_ask): " || return 1
+    if ! account_exists "$name"; then
+        ui_warn "$(t acc_not_found "$name")"
+        return 1
     fi
-else
-    echo -e "${YELLOW}[WARNING] Default installation directory not found: ${INSTALL_DIR}. Cannot read password automatically.${NC}" >&2
-    echo -e "${BLUE}Please enter the database password for user '$DB_USER':${NC}"
-    read -s -p "Database Password: " DB_PASS_input
-    echo ""
-    if [[ -z "$DB_PASS_input" ]]; then
-        error_exit "Database password not provided."
-    fi
-    DB_PASS="$DB_PASS_input"
-fi
+    ask_password pass
+    u=$(ak_sql_escape "$name")
+    p=$(ak_sql_escape "$pass")
+    hash=$(printf '%s' "$pass" | md5sum | cut -d' ' -f1)
+    pq -d "$DB_MEMBER" -c "UPDATE tb_user SET password = '$p', pwd = '$hash' WHERE mid = '$u';" >>"$LOG_FILE" 2>&1 || {
+        ui_err "$(t acc_db_error "$LOG_FILE")"; return 1; }
+    pq -d "$DB_ACCOUNT" -c "UPDATE accounts SET password = '$p' WHERE username = '$u';" >>"$LOG_FILE" 2>&1 || true
+    ui_ok "$(t acc_updated "$name")"
+    return 0
+}
 
-while true; do
-    if [[ -z "$DB_PASS" ]]; then
-         error_exit "Database password could not be determined. Exiting."
+set_pvalues() {
+    local name value u
+    ak_read name "  $(t acc_user_ask): " || return 1
+    if ! account_exists "$name"; then
+        ui_warn "$(t acc_not_found "$name")"
+        return 1
     fi
-    create_game_account "$DB_PASS"
+    while :; do
+        ak_read value "  $(t acc_pvalues_ask): " || return 1
+        [[ $value =~ ^[0-9]+$ ]] && break
+        ui_warn "$(t acc_number_bad)"
+    done
+    u=$(ak_sql_escape "$name")
+    pq -d "$DB_MEMBER" -c "UPDATE tb_user SET pvalues = $value WHERE mid = '$u';" >>"$LOG_FILE" 2>&1 || {
+        ui_err "$(t acc_db_error "$LOG_FILE")"; return 1; }
+    ui_ok "$(t acc_updated "$name")"
+    return 0
+}
 
-    echo ""
-    read -p "Create another account? [Y/n]: " continue_choice
-    if [[ "$continue_choice" =~ ^[Nn]$ ]]; then
-        break
+grant_gm() {
+    local name u uid
+    ak_read name "  $(t acc_user_ask): " || return 1
+    if ! account_exists "$name"; then
+        ui_warn "$(t acc_not_found "$name")"
+        return 1
     fi
+    u=$(ak_sql_escape "$name")
+    uid=$(pq -d "$DB_MEMBER" -c "SELECT idnum FROM tb_user WHERE mid = '$u';")
+    [[ -n $uid ]] || return 1
+    if [[ $(pq -d "$DB_ACCOUNT" -c "SELECT 1 FROM gm_tool_accounts WHERE id = $uid LIMIT 1;") == "1" ]]; then
+        pq -d "$DB_ACCOUNT" -c "UPDATE gm_tool_accounts SET privilege = 5 WHERE id = $uid;" >>"$LOG_FILE" 2>&1
+    else
+        local pass
+        pass=$(pq -d "$DB_MEMBER" -c "SELECT password FROM tb_user WHERE idnum = $uid;")
+        pq -d "$DB_ACCOUNT" -c "INSERT INTO gm_tool_accounts (id, account_name, password, privilege) VALUES ($uid, '$u', '$(ak_sql_escape "$pass")', 5);" >>"$LOG_FILE" 2>&1
+    fi
+    ui_ok "$(t acc_updated "$name")"
+    ui_plain "${C_GREY}$(t admin_gm_hint)${C_RESET}"
+    return 0
+}
+
+run_batch() {
+    [[ $BATCH_USER =~ ^[a-z0-9]{3,16}$ ]] || { ui_err "$(t acc_user_bad)"; exit 1; }
+    (( ${#BATCH_PASS} >= 6 )) || { ui_err "$(t acc_pass_short)"; exit 1; }
+    account_exists "$BATCH_USER" && { ui_err "$(t acc_user_taken "$BATCH_USER")"; exit 1; }
+    local pv="${BATCH_PVALUES:-0}"
+    [[ $pv =~ ^[0-9]+$ ]] || pv=0
+    create_account "$BATCH_USER" "$BATCH_PASS" "$pv"
+    exit $?
+}
+
+ui_banner "$(t acc_title) $AK_ACCOUNT_VERSION" "$INSTALL_DIR"
+connect
+
+[[ -n $BATCH_USER ]] && run_batch
+
+while :; do
+    choice=""
+    ui_menu choice "$(t choose)" "$(t menu_create)" "$(t menu_passwd)" "$(t menu_points)" "$(t menu_gm)"
+
+    case "$choice" in
+        1)
+            username=""; password=""; pvalues=0
+            ask_username username
+            ask_password password
+            if ui_confirm "$(t acc_pvalues_q)" n; then
+                while :; do
+                    ak_read pvalues "  $(t acc_pvalues_ask): " || break
+                    [[ $pvalues =~ ^[0-9]+$ ]] && break
+                    ui_warn "$(t acc_number_bad)"
+                done
+            fi
+            create_account "$username" "$password" "${pvalues:-0}" || true
+            ;;
+        2) change_password || true ;;
+        3) set_pvalues || true ;;
+        4) grant_gm || true ;;
+    esac
+
+    printf '\n'
+    ui_confirm "$(t acc_more_q)" y || break
 done
 
-echo -e "\n${GREEN}Account creation process finished.${NC}"
-exit 0
+printf '\n'
+ui_ok "$(t acc_bye)"

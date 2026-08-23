@@ -1,89 +1,244 @@
-## How to Use the AK Server Installer Script
+# Aura Kingdom Server Installer
 
-To install and set up the AK Server using the installer script, follow these simple steps:
+An installer and management toolkit for the Aura Kingdom (hxsy) server files.
+Everything is guided, translated into 10 languages, and designed so that a
+first-time user can get a working server without touching a config file.
 
-- **Connect to Your Server:** Use SSH to connect to your server, either using an SSH client or your terminal.
+**Languages:** English · Deutsch · Русский · Français · 中文 (简体) · 한국어 · 日本語 · Português (PT/BR) · Türkçe
 
-- **Run the Installer Command:** Once connected, execute the following command in your server’s terminal:
+---
 
-```sh
-cd /root && curl -o fullinstaller.sh https://raw.githubusercontent.com/MrDulgan/AKF/main/fullinstaller.sh && chmod +x fullinstaller.sh && ./fullinstaller.sh
+## Quick install
+
+Connect to your server over SSH as `root` and run:
+
+```bash
+cd /root && curl -fsSLO https://raw.githubusercontent.com/MrDulgan/AKF/main/fullinstaller.sh && chmod +x fullinstaller.sh && ./fullinstaller.sh
 ```
 
-## AK Installer Features :
+The installer asks for your language, the address players will connect to, and
+an administrator account. Everything else is automatic.
 
-- **Interactive Installer:** The script starts with a welcoming message and interacts with the user by asking for input (e.g., IP selection) during the installation process.
+If `raw.githubusercontent.com` is blocked on your network, use the mirror:
 
-- **Supports Debian and CentOS:** Automatically detects if the system is running Debian or CentOS, and adjusts package management and installation commands accordingly.
+```bash
+cd /root && curl -fsSLO https://cdn.jsdelivr.net/gh/MrDulgan/AKF@main/fullinstaller.sh && chmod +x fullinstaller.sh && ./fullinstaller.sh
+```
 
-- **Automatic Locale Configuration:** It installs the appropriate packages (locales for Debian, glibc-langpack-en for CentOS) and generates required locales (en_US.UTF-8, POSIX, etc.) based on the detected operating system, ensuring compatibility and proper locale configuration.
+---
 
-- **Kernel Version Compatibility Warning:** Notifies users if the kernel version is 6.x or higher, recommending downgrading to 5.x for better compatibility with the server binaries.
+## Requirements
 
-- **PostgreSQL Management:** Checks if PostgreSQL is installed and manages the installation of version 13. It can remove existing versions and install the correct one if needed.
+|                | Minimum | Recommended |
+| -------------- | ------- | ----------- |
+| CPU            | x86_64  | x86_64, 2 cores |
+| Memory         | 1 GB (a swap file is offered) | 4 GB |
+| Free disk      | 3 GB    | 10 GB |
+| Access         | root    | root |
 
-- **Password Security:** Generates a secure random password for the PostgreSQL user and ensures proper security configurations.
+**Supported systems**
 
-- **Firewall Configuration:** Automatically configures firewall rules for necessary ports, supporting both UFW and Firewalld, depending on the system.
+- Debian 11, 12, 13
+- Ubuntu 20.04, 22.04, 24.04
+- Rocky Linux / AlmaLinux / CentOS Stream 8, 9
 
-- **Directory Handling:** If the installation directory already exists, the script offers options to either delete it or rename it and proceed with the installation.
+The server binaries are x86_64 only. ARM machines (Oracle Ampere, Raspberry Pi,
+Apple Silicon VMs, most "free tier" cloud instances) **cannot** run them, and the
+installer stops with a clear message instead of failing halfway.
 
-- **Server File Download and Extraction:** Downloads server files from a specified URL, unpacks them, and sets proper file permissions.
+---
 
-- **Database Setup:** Automatically creates necessary databases, imports SQL backups, and applies updates such as IP address adjustments in the database.
+## What the installer does
 
-- **File Patching:** Patches specific server binaries and configuration files, including replacing placeholder values with actual server IPs and database credentials.
+| Step | Description |
+| ---- | ----------- |
+| System check | Architecture, kernel, memory, disk, connectivity, virtualisation |
+| Address | Detects local and public IPs, warns about NAT and port forwarding |
+| Packages | Installs only what is needed, per distribution |
+| Locales | Generates `en_US.UTF-8` |
+| PostgreSQL | Installs 13 from the PGDG repository; falls back to the newest available version and says so |
+| Database security | Random 24-character password, `md5` authentication (required by the old client library the game binaries link against), local-only access by default |
+| Firewall | Opens the game ports on UFW or firewalld |
+| Server files | Downloads and verifies the archive, or uses a local one |
+| Runtime libraries | Detects whether the binaries are 32- or 64-bit and installs the matching libraries |
+| Databases | Creates `FFAccount`, `FFDB1`, `FFMember` and imports the dumps |
+| Patching | Writes your IP into the binaries with an exact byte-level patch, keeps `.orig` backups |
+| vsyscall | Adds `vsyscall=emulate` to the kernel command line, which the old binaries need |
+| Verification | Checks the service, databases, binaries, shared libraries, kernel flags and ports |
 
-- **GRUB Configuration for Compatibility:** Configures the GRUB bootloader to enable vsyscall emulation, which is required for certain server binaries to function properly.
+At the end you get a summary with every credential, also written to
+`<install-dir>/install-summary.txt` (mode `600`).
 
-- **Admin Account Creation:** The script prompts the user to create an admin account for managing the server, ensuring that the admin account has the highest privileges.
+---
 
-- **Start and Stop Scripts:** Downloads and configures start and stop scripts for easily managing the server once it is set up.
+## Options
 
-- **Comprehensive Error Handling:** At each step, if an error occurs, the script provides clear error messages, allowing users to diagnose and resolve issues effectively.
+```
+./fullinstaller.sh [options]
 
-- **Final Installation Summary:** Once the installation is complete, the script provides a summary of important details, including the server IP, PostgreSQL version, database credentials, and paths to start the server.
+  --lang=CODE          en de ru fr zh ko ja pt pt_BR tr
+  --ip=ADDRESS         Public address players will connect to
+  --dir=PATH           Installation folder (default: /root/hxsy)
+  --archive=PATH       Use a local server archive instead of downloading
+  --archive-url=URL    Download the server archive from a direct HTTP(S) link
+  --pg-version=N       PostgreSQL major version (default: 13)
+  --admin-user=NAME    Create the GM account without prompting
+  --admin-pass=PASS    Password for --admin-user
+  --expose-db          Allow remote PostgreSQL connections
+  --service            Install the systemd service
+  --no-service         Do not install the systemd service
+  --yes                Accept every confirmation
+  --non-interactive    Never ask anything (implies --yes)
+  --doctor             Only diagnose an existing installation
+  --help               Show this text
+```
 
+### Unattended install
 
+```bash
+./fullinstaller.sh --non-interactive --lang=en --ip=203.0.113.10 \
+                   --admin-user=gm --admin-pass=changeme123 --service
+```
 
-## Start Script Features :
+### Install from a local archive
 
-- **Directory Management:** Ensures that the Logs/Startup directory exists. If it doesn’t, the script automatically creates it and logs the creation process.
+Useful when the MEGA download keeps failing. Upload the archive yourself, then:
 
-- **Comprehensive Logging:** Creates a startup_logs file within the Logs/Startup directory to record all actions and outputs during the server startup process.
+```bash
+./fullinstaller.sh --archive=/root/hxsy.zip
+```
 
-- **Graceful Shutdown of Servers:** Silently stops any currently running server instances (LoginServer, GatewayServer, etc.) before starting new ones to avoid conflicts.
+---
 
-- **CTRL+C Handling:** Includes a trap function that listens for CTRL+C interrupts. If triggered, it stops all servers gracefully using the stop script before exiting.
+## Running the server
 
-- **Server Startup Process:** Starts multiple servers (TicketServer, GatewayServer, LoginServer, MissionServer, WorldServer, ZoneServer) one by one, logging success or failure for each, and checks if the server process is running after startup.
+```bash
+/root/hxsy/start        # start every server and show a live status view
+/root/hxsy/stop         # stop everything and archive the logs
+```
 
-- **Port Handling:** Supports passing a specific port for servers that require it, such as the TicketServer which starts on port 7777.
+`start` launches the six servers in order, writes a PID file per server, waits
+until each one is actually listening, and then shows uptime, CPU and memory
+usage. `CTRL+C` performs a clean shutdown. If a server crashes it is reported
+immediately, and if all of them are gone the script exits with an error so
+systemd can restart it.
 
-- **Process Management:** Tracks the process IDs (PIDs) of each running server to monitor their status continuously and handle crashes.
+### As a system service
 
-- **Resource Usage Monitoring:** Displays the uptime, CPU, and RAM usage in real-time once all servers are started, giving users insight into the server’s performance.
+If you let the installer create the service (or ran it with `--service`):
 
-- **Crash Detection:** Actively monitors if any server crashes during operation, notifying the user via the console and logging the event in the startup log.
+```bash
+systemctl start aurakingdom
+systemctl stop aurakingdom
+systemctl restart aurakingdom
+systemctl status aurakingdom
+journalctl -u aurakingdom -f
+```
 
-- **Real-time Uptime Display:** Continuously updates the terminal with the server's running time (in days, hours, minutes, seconds) and system resource usage (CPU and RAM).
+---
 
+## Accounts
 
+```bash
+/root/hxsy/account_creator.sh
+```
 
-## Stop Script Features:
+A menu lets you create an account, change a password, change the point balance
+(`pvalues`), or grant GM rights. It can also run unattended:
 
-- **Log Directory Management:** Ensures the Logs directory exists within the installation path. If it doesn’t, the script creates it to store logs safely.
+```bash
+/root/hxsy/account_creator.sh --user=player1 --pass=secret123 --pvalues=1000
+```
 
-- **System Log Clearance:** Clears a list of key system log files (syslog, wtmp, secure, etc.), ensuring old logs are removed to free up space and maintain a clean logging environment.
+To use GM commands in the game, create a character first, then set `privilege`
+to `5` for that character in the `player_characters` table of `FFDB1`.
 
-- **Old Server Log Cleanup:** Automatically finds and deletes all logs in the Logs directory except for the Startup folder, helping to keep the directory organized by removing unnecessary files.
+---
 
-- **Server Log Archiving:** Moves server logs into the Logs directory, renaming them with the current date to ensure easy tracking of old logs for later analysis.
+## Troubleshooting
 
-- **Graceful Server Shutdown:** Stops all servers (ZoneServer, WorldServer, MissionServer, LoginServer, GatewayServer, TicketServer) in reverse order, ensuring that they are properly shut down and preventing any conflicts.
+Run the built-in diagnosis first — it checks everything the installer set up and
+reports what is broken:
 
-- **Success and Error Notifications:** Provides clear color-coded messages indicating whether each server was successfully stopped or if it was already inactive, ensuring full transparency in the shutdown process.
+```bash
+/root/hxsy/fullinstaller.sh --doctor
+```
 
-- **Comprehensive Log Management:** After shutting down servers, the script moves all server logs into the Logs directory, ensuring that no logs are lost and they are stored for future reference.
+**The server starts but nobody can connect.**
+Check that you selected the right address during installation. If your machine
+is behind a router or a cloud firewall, the public address must be reachable and
+these TCP ports forwarded: `5567 5568 6543 7654 7777 7878 10021 10022`.
+To change the address afterwards, re-run the installer.
 
-The whole script including start and stop is coded by **Dulgan**.
+**A server exits immediately.**
+Almost always missing `vsyscall=emulate`. Verify with:
+
+```bash
+grep -o vsyscall=emulate /proc/cmdline
+```
+
+If it prints nothing, reboot — the installer already added it to the bootloader
+and the setting only takes effect after a restart.
+
+**`error while loading shared libraries`.**
+The binaries are 32-bit and the 32-bit runtime is missing. `--doctor` names the
+exact libraries. On Debian and Ubuntu:
+
+```bash
+dpkg --add-architecture i386 && apt-get update && apt-get install -y libc6:i386 libstdc++6:i386 zlib1g:i386
+```
+
+**The download fails.**
+MEGA enforces daily transfer limits. Wait a few hours, or download the archive
+on another machine, upload it to the server and run the installer with
+`--archive=/root/hxsy.zip`.
+
+**Authentication failure in the server logs.**
+The game binaries only speak `md5` authentication. The installer configures
+PostgreSQL accordingly; if you changed `password_encryption` to
+`scram-sha-256` afterwards, change it back and reset the password.
+
+**Anything else.**
+The full log is at `/var/log/ak-installer.log`. Attach it when asking for help —
+it contains every command the installer ran and its output.
+
+---
+
+## Files and locations
+
+| Path | Purpose |
+| ---- | ------- |
+| `/root/hxsy` | Server files (configurable with `--dir`) |
+| `/root/hxsy/install-summary.txt` | Credentials and paths, mode `600` |
+| `/root/hxsy/Logs/` | Per-server output, startup logs, archived logs |
+| `/root/hxsy/Logs/run/` | PID files |
+| `/var/log/ak-installer.log` | Installer log |
+| `/etc/ak-server.conf` | Install folder, language and IP, shared by all scripts |
+| `/etc/systemd/system/aurakingdom.service` | Optional service unit |
+
+Original configuration files are never overwritten without a backup: `postgresql.conf`,
+`pg_hba.conf` and `/etc/default/grub` get an `.ak-backup` copy, and patched
+binaries keep an `.orig` copy next to them.
+
+---
+
+## Repository layout
+
+| File | Purpose |
+| ---- | ------- |
+| `fullinstaller.sh` | The installer and the `--doctor` diagnosis |
+| `common.sh` | Shared UI, logging, helpers and the translation catalogue |
+| `start` | Starts the servers and shows the live status view |
+| `stop` | Stops the servers and archives the logs |
+| `account_creator.sh` | Account management |
+
+## Adding a language
+
+All strings live in `common.sh` as one associative array per language. To add
+one, copy `AK_MSG_en`, translate the values, keep every `%s` placeholder in the
+same order, then add the code to `AK_LANGS` and a display name to
+`AK_LANG_NAMES`. Missing keys automatically fall back to English.
+
+---
+
+Written by **Dulgan**.
