@@ -63,12 +63,11 @@ Examples:
 EOF
 }
 
-bootstrap_common() {
+resolve_common() {
     local here dest url
     here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
     if [[ -r "$here/common.sh" ]]; then
-        # shellcheck source=common.sh
-        . "$here/common.sh"
+        printf '%s' "$here/common.sh"
         return 0
     fi
     dest="$(mktemp -d)/common.sh"
@@ -79,12 +78,8 @@ bootstrap_common() {
             wget -q --timeout=30 -O "$dest" "$url/common.sh" && break
         fi
     done
-    if [[ ! -s $dest ]]; then
-        echo "ERROR: common.sh could not be downloaded. Check your internet connection." >&2
-        exit 1
-    fi
-    # shellcheck source=common.sh
-    . "$dest"
+    [[ -s $dest ]] || return 1
+    printf '%s' "$dest"
 }
 
 on_error() {
@@ -1133,7 +1128,6 @@ run_doctor() {
 }
 
 main() {
-    bootstrap_common
     trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
 
     check_bash
@@ -1230,5 +1224,12 @@ main() {
     ak_log "installation finished"
     return 0
 }
+
+AK_COMMON_FILE="$(resolve_common)" || {
+    echo "ERROR: common.sh could not be downloaded. Check your internet connection." >&2
+    exit 1
+}
+# shellcheck source=common.sh
+. "$AK_COMMON_FILE"
 
 [[ ${AK_SOURCE_ONLY:-0} == 1 ]] || main "$@"
